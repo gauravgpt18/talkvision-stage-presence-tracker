@@ -193,17 +193,22 @@ def reset_session():
 # ---------------------------------------------------------
 @st.cache_resource
 def load_holistic_landmarker():
-    base_options = python.BaseOptions(model_asset_path="holistic_landmarker.task")
-    options = vision.HolisticLandmarkerOptions(
-        base_options=base_options,
-        running_mode=vision.RunningMode.IMAGE,
-        min_pose_detection_confidence=0.50,
-        min_pose_presence_confidence=0.50,
-        min_hand_landmarks_confidence=0.50
-    )
-    return vision.HolisticLandmarker.create_from_options(options)
+    try:
+        base_options = python.BaseOptions(model_asset_path="holistic_landmarker.task")
+        options = vision.HolisticLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.IMAGE,
+            min_pose_detection_confidence=0.50,
+            min_pose_presence_confidence=0.50,
+            min_hand_landmarks_confidence=0.50
+        )
+        return vision.HolisticLandmarker.create_from_options(options), None
+    except Exception as exc:
+        return None, str(exc)
 
-detector = load_holistic_landmarker()
+detector, model_err = load_holistic_landmarker()
+if model_err:
+    st.warning(f"MediaPipe Holistic engine could not initialize in this environment ({model_err}). Local webcam tracking requires a compatible Python/MediaPipe setup.")
 
 def as_landmark_list(field):
     """Safely converts HolisticLandmarker output into a list of NormalizedLandmark items."""
