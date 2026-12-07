@@ -5,10 +5,13 @@ import pandas as pd
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
+from streamlit_webrtc import webrtc_streamer, WebRtcMode, VideoProcessorBase
+import av
 from PIL import Image
 import io
 import time
 import math
+import threading
 
 # ---------------------------------------------------------
 # 1. PAGE CONFIG & REFINED DARK STUDIO UI THEME
@@ -139,7 +142,7 @@ st.markdown("""
         color: #38bdf8 !important;
     }
 
-    [data-testid="stImage"] img {
+    [data-testid="stImage"] img, [data-testid="stVideo"] video {
         border-radius: 16px;
         border: 1.5px solid rgba(56, 189, 248, 0.32);
         box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
@@ -148,44 +151,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# 2. SESSION STATE INITIALIZATION & RESET
+# 2. SHARED STATE & MEDIAPIPE LOADER
 # ---------------------------------------------------------
 W_RES, H_RES = 960, 540
 
-SESSION_DEFAULTS = {
-    "heatmap_acc": np.zeros((H_RES, W_RES), dtype=np.float32),
-    "open_frames": 0,
-    "closed_frames": 0,
-    "balanced_frames": 0,
-    "total_samples": 0,
-    "zone_counts": {"Left Stage": 0, "Center Stage": 0, "Right Stage": 0},
-    "distance_px": 0.0,
-    "hand_motion_events": 0,
-    "prev_hip_pt": None,
-    "prev_hand_pt": None,
-    "last_snapshot_id": None,
-}
-
-for key, val in SESSION_DEFAULTS.items():
-    if key not in st.session_state:
-        st.session_state[key] = val
-
-def reset_session():
-    st.session_state.heatmap_acc = np.zeros((H_RES, W_RES), dtype=np.float32)
-    st.session_state.open_frames = 0
-    st.session_state.closed_frames = 0
-    st.session_state.balanced_frames = 0
-    st.session_state.total_samples = 0
-    st.session_state.zone_counts = {"Left Stage": 0, "Center Stage": 0, "Right Stage": 0}
-    st.session_state.distance_px = 0.0
-    st.session_state.hand_motion_events = 0
-    st.session_state.prev_hip_pt = None
-    st.session_state.prev_hand_pt = None
-    st.session_state.last_snapshot_id = None
-
-# ---------------------------------------------------------
-# 3. MEDIAPIPE HOLISTIC LANDMARKER & ANALYSIS HELPERS
-# ---------------------------------------------------------
 @st.cache_resource
 def load_holistic_landmarker():
     try:
@@ -202,6 +171,48 @@ def load_holistic_landmarker():
         return None, str(exc)
 
 detector, model_err = load_holistic_landmarker()
+
+class SharedStageTracker:
+    """Thread-safe tracker shared between WebRTC background video thread and Streamlit UI."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.heatmap_acc = np.zeros((H_RES, W_RES), dtype=np.float32)
+            self.open_frames = 0
+            self.closed_frames = 0
+            self.balanced_frames = 0
+            self.total_samples = 0
+            self.zone_counts = {"Left Stage": 0, "Center Stage": 0, "Right Stage": 0}
+            self.distance_px = 0.0
+            self.hand_motion_events = 0
+            self.prev_hip_pt = None
+            self.prev_hand_pt = None
+            self.last_posture = "Standby"
+            self.last_zone = "Center Stage"
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "heatmap_acc": self.heatmap_acc.copy(),
+                "open_frames": self.open_frames,
+                "closed_frames": self.closed_frames,
+                "balanced_frames": self.balanced_frames,
+                "total_samples": self.total_samples,
+                "zone_counts": dict(self.zone_counts),
+                "distance_px": self.distance_px,
+                "hand_motion_events": self.hand_motion_events,
+                "last_posture": self.last_posture,
+                "last_zone": self.last_zone,
+            }
+
+@st.cache_resource
+def get_shared_tracker():
+    return SharedStageTracker()
+
+tracker = get_shared_tracker()
 
 def as_landmark_list(field):
     if not field:
@@ -246,93 +257,96 @@ def render_heatmap_bgr(acc_array):
     colored = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
     return norm, colored
 
-def process_frame_for_stage(frame_bgr, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots):
-    """Runs Holistic inference on a mirrored BGR frame and updates session heatmap/KPIs."""
+def process_frame_live(frame_bgr, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots):
     frame = cv2.resize(frame_bgr, (W_RES, H_RES))
     h, w = H_RES, W_RES
     posture_label = "No Speaker Detected"
     posture_col = (148, 163, 184)
     current_zone = "N/A"
 
-    if detector is not None:
-        small_rgb = cv2.cvtColor(cv2.resize(frame, (480, 270)), cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=small_rgb)
-        result = detector.detect(mp_image)
+    with tracker.lock:
+        heat_acc = tracker.heatmap_acc
+        prev_hip = tracker.prev_hip_pt
+        prev_hand = tracker.prev_hand_pt
 
-        pose = as_landmark_list(getattr(result, "pose_landmarks", None))
-        if len(pose) >= 13:
-            posture_label, posture_col = analyze_speaker_posture(pose)
+        if detector is not None:
+            small_rgb = cv2.cvtColor(cv2.resize(frame, (480, 270)), cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=small_rgb)
+            result = detector.detect(mp_image)
 
-            st.session_state.total_samples += 1
-            if posture_label == "Open Posture":
-                st.session_state.open_frames += 1
-            elif posture_label == "Closed Posture":
-                st.session_state.closed_frames += 1
-            else:
-                st.session_state.balanced_frames += 1
+            pose = as_landmark_list(getattr(result, "pose_landmarks", None))
+            if len(pose) >= 13:
+                posture_label, posture_col = analyze_speaker_posture(pose)
 
-            if len(pose) > 24 and pose[23].y < 0.95 and pose[24].y < 0.95:
-                body_x = int(((pose[23].x + pose[24].x) / 2.0) * w)
-                body_y = int(((pose[23].y + pose[24].y) / 2.0) * h)
-            else:
-                body_x = int(((pose[11].x + pose[12].x) / 2.0) * w)
-                body_y = int(((pose[11].y + pose[12].y) / 2.0) * h)
+                tracker.total_samples += 1
+                if posture_label == "Open Posture":
+                    tracker.open_frames += 1
+                elif posture_label == "Closed Posture":
+                    tracker.closed_frames += 1
+                else:
+                    tracker.balanced_frames += 1
 
-            if st.session_state.prev_hip_pt is not None:
-                step_dist = math.hypot(
-                    body_x - st.session_state.prev_hip_pt[0],
-                    body_y - st.session_state.prev_hip_pt[1]
-                )
-                if 3.0 < step_dist < 95.0:
-                    st.session_state.distance_px += step_dist
-            st.session_state.prev_hip_pt = (body_x, body_y)
+                if len(pose) > 24 and pose[23].y < 0.95 and pose[24].y < 0.95:
+                    body_x = int(((pose[23].x + pose[24].x) / 2.0) * w)
+                    body_y = int(((pose[23].y + pose[24].y) / 2.0) * h)
+                else:
+                    body_x = int(((pose[11].x + pose[12].x) / 2.0) * w)
+                    body_y = int(((pose[11].y + pose[12].y) / 2.0) * h)
 
-            if body_x < w // 3:
-                current_zone = "Left Stage"
-            elif body_x > (2 * w) // 3:
-                current_zone = "Right Stage"
-            else:
-                current_zone = "Center Stage"
-            st.session_state.zone_counts[current_zone] += 1
+                if prev_hip is not None:
+                    step_dist = math.hypot(body_x - prev_hip[0], body_y - prev_hip[1])
+                    if 3.0 < step_dist < 95.0:
+                        tracker.distance_px += step_dist
+                tracker.prev_hip_pt = (body_x, body_y)
 
-            spot = np.zeros((h, w), dtype=np.float32)
-            if 0 <= body_x < w and 0 <= body_y < h:
-                cv2.circle(spot, (body_x, body_y), trail_radius, float(heat_gain), -1)
+                if body_x < w // 3:
+                    current_zone = "Left Stage"
+                elif body_x > (2 * w) // 3:
+                    current_zone = "Right Stage"
+                else:
+                    current_zone = "Center Stage"
+                tracker.zone_counts[current_zone] += 1
 
-            for raw_hand in [
-                getattr(result, "left_hand_landmarks", None),
-                getattr(result, "right_hand_landmarks", None)
-            ]:
-                hand_group = as_landmark_list(raw_hand)
-                if len(hand_group) > 0:
-                    wrist_pt = hand_group[0]
-                    hwx, hwy = int(wrist_pt.x * w), int(wrist_pt.y * h)
-                    if st.session_state.prev_hand_pt is not None:
-                        h_step = math.hypot(
-                            hwx - st.session_state.prev_hand_pt[0],
-                            hwy - st.session_state.prev_hand_pt[1]
-                        )
-                        if h_step > 28.0:
-                            st.session_state.hand_motion_events += 1
-                    st.session_state.prev_hand_pt = (hwx, hwy)
+                spot = np.zeros((h, w), dtype=np.float32)
+                if 0 <= body_x < w and 0 <= body_y < h:
+                    cv2.circle(spot, (body_x, body_y), trail_radius, float(heat_gain), -1)
 
-                    for h_pt in hand_group:
-                        hx, hy = int(h_pt.x * w), int(h_pt.y * h)
-                        if 0 <= hx < w and 0 <= hy < h:
-                            cv2.circle(spot, (hx, hy), 14, float(heat_gain * 0.35), -1)
-                            if show_pose_dots:
-                                cv2.circle(frame, (hx, hy), 3, (250, 204, 21), -1)
+                for raw_hand in [
+                    getattr(result, "left_hand_landmarks", None),
+                    getattr(result, "right_hand_landmarks", None)
+                ]:
+                    hand_group = as_landmark_list(raw_hand)
+                    if len(hand_group) > 0:
+                        wrist_pt = hand_group[0]
+                        hwx, hwy = int(wrist_pt.x * w), int(wrist_pt.y * h)
+                        if prev_hand is not None:
+                            h_step = math.hypot(hwx - prev_hand[0], hwy - prev_hand[1])
+                            if h_step > 28.0:
+                                tracker.hand_motion_events += 1
+                        prev_hand = (hwx, hwy)
+                        tracker.prev_hand_pt = prev_hand
 
-            spot = cv2.GaussianBlur(spot, (51, 51), 0)
-            st.session_state.heatmap_acc = np.clip(st.session_state.heatmap_acc + spot, 0, 255)
+                        for h_pt in hand_group:
+                            hx, hy = int(h_pt.x * w), int(h_pt.y * h)
+                            if 0 <= hx < w and 0 <= hy < h:
+                                cv2.circle(spot, (hx, hy), 14, float(heat_gain * 0.35), -1)
+                                if show_pose_dots:
+                                    cv2.circle(frame, (hx, hy), 3, (250, 204, 21), -1)
 
-            if show_pose_dots:
-                for idx_p in [11, 12, 13, 14, 15, 16, 23, 24]:
-                    if idx_p < len(pose):
-                        px, py = int(pose[idx_p].x * w), int(pose[idx_p].y * h)
-                        cv2.circle(frame, (px, py), 5, posture_col, -1)
+                spot = cv2.GaussianBlur(spot, (51, 51), 0)
+                tracker.heatmap_acc = np.clip(heat_acc + spot, 0, 255)
+                heat_acc = tracker.heatmap_acc
 
-    norm_heat, colored_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
+                if show_pose_dots:
+                    for idx_p in [11, 12, 13, 14, 15, 16, 23, 24]:
+                        if idx_p < len(pose):
+                            px, py = int(pose[idx_p].x * w), int(pose[idx_p].y * h)
+                            cv2.circle(frame, (px, py), 5, posture_col, -1)
+
+        tracker.last_posture = posture_label
+        tracker.last_zone = current_zone
+
+    norm_heat, colored_heat = render_heatmap_bgr(heat_acc)
 
     if view_mode == "Pure Movement Heatmap":
         composed = colored_heat.copy()
@@ -361,15 +375,15 @@ def process_frame_for_stage(frame_bgr, view_mode, heat_gain, trail_radius, show_
         (248, 250, 252),
         2
     )
-    return composed, posture_label, current_zone
+    return composed
 
 def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_bursts, zone_counts, total_samples):
-    if total_samples < 3:
+    if total_samples < 5:
         return (
             0,
             "Insufficient Data",
-            ["Capture or stream a few practice frames in front of the camera to generate personalized suggestions."],
-            "TalkVision — Speaker Coaching Report\nStatus: Not enough samples recorded yet.\n"
+            ["Start the live camera stream and speak/move for a few seconds to generate personalized coaching suggestions."],
+            "TalkVision — Speaker Coaching Report\nStatus: Not enough live frames analyzed yet.\n"
         )
 
     zone_total = max(1, sum(zone_counts.values()))
@@ -391,7 +405,7 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
 
     if dominant_share > 75.0:
         zone_pts = 18
-        suggestions.append(f"Expand zone coverage: you spent {dominant_share:.0f}% of samples in {dominant_zone}. Step into other zones when shifting ideas.")
+        suggestions.append(f"Expand zone coverage: you spent {dominant_share:.0f}% of the time in {dominant_zone}. Step into other zones when shifting ideas.")
     else:
         zone_pts = 35
         suggestions.append(f"Balanced zone coverage: you used multiple stage zones (most time in {dominant_zone} at {dominant_share:.0f}%).")
@@ -414,7 +428,7 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
         "TALKVISION — SPEAKER COACHING REPORT\n"
         "==================================================\n"
         f"Overall Presence Score : {score}/100 ({rating})\n"
-        f"Samples Analyzed       : {total_samples}\n"
+        f"Frames Analyzed        : {total_samples}\n"
         f"Open Posture           : {open_pct:.1f}%\n"
         f"Balanced Posture       : {balanced_pct:.1f}%\n"
         f"Closed Posture         : {closed_pct:.1f}%\n"
@@ -429,15 +443,22 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
     return score, rating, suggestions, report_txt
 
 # ---------------------------------------------------------
-# 4. SIDEBAR CONTROLS & LIVE SUMMARY
+# 3. SIDEBAR CONTROLS & LIVE KPI SUMMARY
 # ---------------------------------------------------------
+snap_data = tracker.snapshot()
+total_s = max(1, snap_data["total_samples"])
+open_pct = (snap_data["open_frames"] / total_s) * 100.0
+closed_pct = (snap_data["closed_frames"] / total_s) * 100.0
+balanced_pct = (snap_data["balanced_frames"] / total_s) * 100.0
+est_meters = snap_data["distance_px"] / 180.0
+
 with st.sidebar:
     st.markdown("### 🎛️ Stage & Heatmap Controls")
-    camera_source = st.radio(
-        "Camera Input Mode",
-        ["Browser Camera (Cloud & Local)", "Continuous Webcam (Local Only)"],
+    stream_mode = st.radio(
+        "Live Camera Mode",
+        ["Browser WebRTC (Cloud & Local)", "Local OpenCV Webcam"],
         index=0,
-        help="Use Browser Camera on Streamlit Cloud so visitors can allow their own browser camera."
+        help="Browser WebRTC streams live video from any visitor's browser on Streamlit Cloud or locally."
     )
     view_mode = st.selectbox(
         "Visualization Mode",
@@ -450,23 +471,17 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("### 📊 Live Session KPIs")
-    total_s = max(1, st.session_state.total_samples)
-    open_pct = (st.session_state.open_frames / total_s) * 100.0
-    closed_pct = (st.session_state.closed_frames / total_s) * 100.0
-    balanced_pct = (st.session_state.balanced_frames / total_s) * 100.0
-    est_meters = st.session_state.distance_px / 180.0
-
     st.metric("Open Posture", f"{open_pct:.1f}%")
     st.metric("Closed Posture", f"{closed_pct:.1f}%")
     st.metric("Stage Travel", f"{est_meters:.1f} m")
-    st.metric("Hand Gesture Bursts", f"{st.session_state.hand_motion_events}")
+    st.metric("Hand Gesture Bursts", f"{snap_data['hand_motion_events']}")
 
     if st.button("🔄 Reset Session Data"):
-        reset_session()
+        tracker.reset()
         st.rerun()
 
 # ---------------------------------------------------------
-# 5. HEADER & LIVE STATUS STRIP
+# 4. HEADER & STATUS STRIP
 # ---------------------------------------------------------
 st.markdown("""
 <div class="studio-header">
@@ -474,7 +489,7 @@ st.markdown("""
         <p class="studio-title">TalkVision — Live Stage Presence & Movement Tracker</p>
         <p class="studio-sub">Presentation Practice Heatmap, Zone Coverage & Personalized Suggestions</p>
     </div>
-    <div class="live-pill">● MediaPipe Holistic + OpenCV</div>
+    <div class="live-pill">● MediaPipe Holistic + WebRTC</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -483,19 +498,19 @@ if model_err:
 
 top1, top2, top3, top4 = st.columns([1.15, 1.35, 1.25, 1.25])
 with top1:
-    run_local_cam = st.toggle("📷 Active Camera Toggle", value=True)
+    run_local_cam = st.toggle("📷 Local Webcam Toggle", value=True)
 with top2:
     posture_box = st.empty()
-    posture_box.markdown("<div class='kpi-box'>Posture: <strong>Standby</strong></div>", unsafe_allow_html=True)
+    posture_box.markdown(f"<div class='kpi-box'>Posture: <strong>{snap_data['last_posture']}</strong></div>", unsafe_allow_html=True)
 with top3:
     zone_box = st.empty()
-    zone_box.markdown("<div class='kpi-box'>Active Zone: <strong>Center Stage</strong></div>", unsafe_allow_html=True)
+    zone_box.markdown(f"<div class='kpi-box'>Active Zone: <strong>{snap_data['last_zone']}</strong></div>", unsafe_allow_html=True)
 with top4:
     open_box = st.empty()
     open_box.markdown(f"<div class='kpi-box'>Open Posture: <strong>{open_pct:.0f}%</strong></div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# 6. THREE TABS: STAGE STUDIO | ANALYTICS & REPORT | USER GUIDE
+# 5. THREE TABS: STAGE STUDIO | ANALYTICS & REPORT | USER GUIDE
 # ---------------------------------------------------------
 tab_studio, tab_report, tab_guide = st.tabs([
     "🎥 Stage Studio",
@@ -504,91 +519,97 @@ tab_studio, tab_report, tab_guide = st.tabs([
 ])
 
 with tab_studio:
-    video_slot = st.empty()
+    if stream_mode == "Browser WebRTC (Cloud & Local)":
+        st.caption("Click **START** below and allow camera access in your browser for live real-time movement & posture tracking.")
 
-    if not run_local_cam:
-        st.info("Camera tracking is paused. Below is your saved movement heatmap from this session.")
-        _, saved_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
-        video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+        class TalkVisionProcessor(VideoProcessorBase):
+            def __init__(self, v_mode, h_gain, t_rad, s_grid, s_dots):
+                self.v_mode = v_mode
+                self.h_gain = h_gain
+                self.t_rad = t_rad
+                self.s_grid = s_grid
+                self.s_dots = s_dots
 
-    elif camera_source == "Browser Camera (Cloud & Local)":
-        st.caption("Allow camera permission in your browser and capture practice frames across Left, Center, and Right zones.")
-        snap = st.camera_input("Capture Practice Frame", label_visibility="collapsed")
+            def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+                img_bgr = frame.to_ndarray(format="bgr24")
+                mirrored = cv2.flip(img_bgr, 1)
+                out_bgr = process_frame_live(
+                    mirrored, self.v_mode, self.h_gain, self.t_rad, self.s_grid, self.s_dots
+                )
+                return av.VideoFrame.from_ndarray(out_bgr, format="bgr24")
 
-        if snap is not None:
-            snap_bytes = snap.getvalue()
-            snap_sig = hashlib_bytes = hash(snap_bytes)
-            pil_frame = Image.open(io.BytesIO(snap_bytes)).convert("RGB")
-            bgr_frame = cv2.flip(cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR), 1)
-
-            composed, posture_label, current_zone = process_frame_for_stage(
-                bgr_frame, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
-            )
-            t_s = max(1, st.session_state.total_samples)
-            live_open = (st.session_state.open_frames / t_s) * 100.0
-            posture_box.markdown(f"<div class='kpi-box'>Posture: <strong>{posture_label}</strong></div>", unsafe_allow_html=True)
-            zone_box.markdown(f"<div class='kpi-box'>Active Zone: <strong>{current_zone}</strong></div>", unsafe_allow_html=True)
-            open_box.markdown(f"<div class='kpi-box'>Open Posture: <strong>{live_open:.0f}%</strong></div>", unsafe_allow_html=True)
-
-            _, jpeg_bytes = cv2.imencode(".jpg", composed, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            video_slot.image(jpeg_bytes.tobytes(), use_container_width=True)
-        else:
-            _, saved_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
-            video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+        webrtc_streamer(
+            key="talkvision-live-webrtc",
+            mode=WebRtcMode.SENDRECV,
+            video_processor_factory=lambda: TalkVisionProcessor(
+                view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
+            ),
+            media_stream_constraints={"video": {"width": {"ideal": 960}, "height": {"ideal": 540}}, "audio": False},
+            async_processing=True,
+        )
+        st.markdown("#### 🔥 Latest Session Heatmap Snapshot")
+        _, cur_heat = render_heatmap_bgr(snap_data["heatmap_acc"])
+        st.image(cv2.cvtColor(cur_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
 
     else:
-        notice = st.info("📷 Initializing local webcam for continuous stage tracking...")
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(0, cv2.CAP_MSMF)
+        video_slot = st.empty()
+        if run_local_cam:
+            notice = st.info("📷 Initializing local webcam for live tracking...")
+            cap = cv2.VideoCapture(0)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(0, cv2.CAP_MSMF)
 
-        ret, warm = cap.read()
-        if not ret or warm is None:
-            notice.error("❌ Unable to access local webcam. Close other camera apps or switch to Browser Camera.")
+            ret, warm = cap.read()
+            if not ret or warm is None:
+                notice.error("❌ Unable to access local webcam. Close other camera apps or switch to Browser WebRTC.")
+            else:
+                notice.empty()
+                frame_count = 0
+                try:
+                    while run_local_cam and cap.isOpened():
+                        ret, frame = cap.read()
+                        if not ret or frame is None:
+                            break
+
+                        mirrored = cv2.flip(frame, 1)
+                        composed = process_frame_live(
+                            mirrored, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
+                        )
+                        cur = tracker.snapshot()
+
+                        frame_count += 1
+                        if frame_count % 6 == 0:
+                            t_now = max(1, cur["total_samples"])
+                            live_open = (cur["open_frames"] / t_now) * 100.0
+                            posture_box.markdown(f"<div class='kpi-box'>Posture: <strong>{cur['last_posture']}</strong></div>", unsafe_allow_html=True)
+                            zone_box.markdown(f"<div class='kpi-box'>Active Zone: <strong>{cur['last_zone']}</strong></div>", unsafe_allow_html=True)
+                            open_box.markdown(f"<div class='kpi-box'>Open Posture: <strong>{live_open:.0f}%</strong></div>", unsafe_allow_html=True)
+
+                        _, jpeg_bytes = cv2.imencode(".jpg", composed, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                        video_slot.image(jpeg_bytes.tobytes(), use_container_width=True)
+                finally:
+                    cap.release()
         else:
-            notice.empty()
-            frame_count = 0
-            try:
-                while run_local_cam and cap.isOpened():
-                    ret, frame = cap.read()
-                    if not ret or frame is None:
-                        break
-
-                    mirrored = cv2.flip(frame, 1)
-                    composed, posture_label, current_zone = process_frame_for_stage(
-                        mirrored, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
-                    )
-
-                    frame_count += 1
-                    if frame_count % 6 == 0:
-                        t_s = max(1, st.session_state.total_samples)
-                        live_open = (st.session_state.open_frames / t_s) * 100.0
-                        posture_box.markdown(f"<div class='kpi-box'>Posture: <strong>{posture_label}</strong></div>", unsafe_allow_html=True)
-                        zone_box.markdown(f"<div class='kpi-box'>Active Zone: <strong>{current_zone}</strong></div>", unsafe_allow_html=True)
-                        open_box.markdown(f"<div class='kpi-box'>Open Posture: <strong>{live_open:.0f}%</strong></div>", unsafe_allow_html=True)
-
-                    _, jpeg_bytes = cv2.imencode(".jpg", composed, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                    video_slot.image(jpeg_bytes.tobytes(), use_container_width=True)
-            finally:
-                cap.release()
+            st.info("Local camera is paused. Showing saved session heatmap.")
+            _, saved_heat = render_heatmap_bgr(snap_data["heatmap_acc"])
+            video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
 
 with tab_report:
     st.markdown("### 📊 Posture & Stage Zone Breakdown")
-    t_s = max(1, st.session_state.total_samples)
     posture_df = pd.DataFrame({
         "Posture Category": ["Open Posture", "Balanced Posture", "Closed Posture"],
         "Share (%)": [
-            round((st.session_state.open_frames / t_s) * 100.0, 1),
-            round((st.session_state.balanced_frames / t_s) * 100.0, 1),
-            round((st.session_state.closed_frames / t_s) * 100.0, 1),
+            round((snap_data["open_frames"] / total_s) * 100.0, 1),
+            round((snap_data["balanced_frames"] / total_s) * 100.0, 1),
+            round((snap_data["closed_frames"] / total_s) * 100.0, 1),
         ]
     })
 
-    zone_total = max(1, sum(st.session_state.zone_counts.values()))
+    zone_total = max(1, sum(snap_data["zone_counts"].values()))
     zone_df = pd.DataFrame({
-        "Stage Zone": list(st.session_state.zone_counts.keys()),
-        "Frames": list(st.session_state.zone_counts.values()),
-        "Time Share (%)": [round((v / zone_total) * 100.0, 1) for v in st.session_state.zone_counts.values()]
+        "Stage Zone": list(snap_data["zone_counts"].keys()),
+        "Frames": list(snap_data["zone_counts"].values()),
+        "Time Share (%)": [round((v / zone_total) * 100.0, 1) for v in snap_data["zone_counts"].values()]
     })
 
     c_left, c_right = st.columns(2)
@@ -605,8 +626,8 @@ with tab_report:
     st.markdown("### 🧠 Speaker Coaching Report & Suggestions")
     score_val, rating_label, tips_list, report_text = build_coaching_report(
         open_pct, closed_pct, balanced_pct, est_meters,
-        st.session_state.hand_motion_events, st.session_state.zone_counts,
-        st.session_state.total_samples
+        snap_data["hand_motion_events"], snap_data["zone_counts"],
+        snap_data["total_samples"]
     )
 
     st.markdown(f"""
@@ -621,7 +642,7 @@ with tab_report:
 
     st.markdown("---")
     st.markdown("### 💾 Export Report, Heatmap & CSV")
-    _, export_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
+    _, export_heat = render_heatmap_bgr(snap_data["heatmap_acc"])
     pil_img = Image.fromarray(cv2.cvtColor(export_heat, cv2.COLOR_BGR2RGB))
     img_buf = io.BytesIO()
     pil_img.save(img_buf, format="PNG")
@@ -629,13 +650,13 @@ with tab_report:
     summary_csv = pd.DataFrame([{
         "presence_score": score_val,
         "rating": rating_label,
-        "total_samples": st.session_state.total_samples,
+        "total_frames": snap_data["total_samples"],
         "open_posture_pct": round(open_pct, 2),
         "balanced_posture_pct": round(balanced_pct, 2),
         "closed_posture_pct": round(closed_pct, 2),
-        "movement_distance_px": round(st.session_state.distance_px, 1),
+        "movement_distance_px": round(snap_data["distance_px"], 1),
         "estimated_distance_m": round(est_meters, 2),
-        "hand_gesture_bursts": st.session_state.hand_motion_events
+        "hand_gesture_bursts": snap_data["hand_motion_events"]
     }]).to_csv(index=False).encode("utf-8")
 
     d1, d2, d3 = st.columns(3)
@@ -667,8 +688,8 @@ with tab_guide:
     with g1:
         st.markdown("""
         <div class="info-card">
-            <div class="info-card-title">1. Cloud & Local Camera</div>
-            <p class="info-card-text">On <strong>Streamlit Cloud</strong>, keep <strong>Browser Camera</strong> selected so visitors can allow their browser camera; on <strong>local VS Code</strong>, you can also switch to <strong>Continuous Webcam</strong>.</p>
+            <div class="info-card-title">1. Live Browser WebRTC</div>
+            <p class="info-card-text">Keep <strong>Browser WebRTC</strong> selected on Streamlit Cloud so any visitor can click <strong>START</strong>, allow browser camera permission, and stream live video.</p>
         </div>
         """, unsafe_allow_html=True)
     with g2:
