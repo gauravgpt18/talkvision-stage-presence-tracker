@@ -22,20 +22,17 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    /* Deep Midnight Indigo & Obsidian Studio Canvas */
     .stApp {
         background: radial-gradient(circle at 15% 10%, #17223b 0%, #090e1a 55%, #050811 100%);
         color: #f1f5f9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
 
-    /* Sidebar Styling */
     section[data-testid="stSidebar"] {
         background: linear-gradient(180deg, #0d1527 0%, #070b14 100%);
         border-right: 1px solid rgba(56, 189, 248, 0.20);
     }
 
-    /* Studio Header Banner */
     .studio-header {
         background: linear-gradient(135deg, rgba(20, 31, 56, 0.96) 0%, rgba(10, 16, 30, 0.99) 100%);
         border: 1px solid rgba(56, 189, 248, 0.30);
@@ -72,7 +69,6 @@ st.markdown("""
         white-space: nowrap;
     }
 
-    /* Top KPI Pills */
     .kpi-box {
         background: rgba(15, 23, 42, 0.90);
         border: 1px solid rgba(148, 163, 184, 0.22);
@@ -83,7 +79,6 @@ st.markdown("""
         color: #e2e8f0;
     }
 
-    /* Cards & Report Box */
     .info-card {
         background: linear-gradient(145deg, #111a2e 0%, #0b1120 100%);
         border: 1px solid rgba(56, 189, 248, 0.22);
@@ -121,7 +116,6 @@ st.markdown("""
         color: #e2e8f0;
     }
 
-    /* Buttons & Tabs */
     .stButton > button, .stDownloadButton > button {
         width: 100%;
         border-radius: 10px;
@@ -145,7 +139,6 @@ st.markdown("""
         color: #38bdf8 !important;
     }
 
-    /* Video / Heatmap Image */
     [data-testid="stImage"] img {
         border-radius: 16px;
         border: 1.5px solid rgba(56, 189, 248, 0.32);
@@ -170,6 +163,7 @@ SESSION_DEFAULTS = {
     "hand_motion_events": 0,
     "prev_hip_pt": None,
     "prev_hand_pt": None,
+    "last_snapshot_id": None,
 }
 
 for key, val in SESSION_DEFAULTS.items():
@@ -187,9 +181,10 @@ def reset_session():
     st.session_state.hand_motion_events = 0
     st.session_state.prev_hip_pt = None
     st.session_state.prev_hand_pt = None
+    st.session_state.last_snapshot_id = None
 
 # ---------------------------------------------------------
-# 3. MEDIAPIPE HOLISTIC LANDMARKER LOADER & HELPERS
+# 3. MEDIAPIPE HOLISTIC LANDMARKER & ANALYSIS HELPERS
 # ---------------------------------------------------------
 @st.cache_resource
 def load_holistic_landmarker():
@@ -207,11 +202,8 @@ def load_holistic_landmarker():
         return None, str(exc)
 
 detector, model_err = load_holistic_landmarker()
-if model_err:
-    st.warning(f"MediaPipe Holistic engine could not initialize in this environment ({model_err}). Local webcam tracking requires a compatible Python/MediaPipe setup.")
 
 def as_landmark_list(field):
-    """Safely converts HolisticLandmarker output into a list of NormalizedLandmark items."""
     if not field:
         return []
     if isinstance(field, (list, tuple)):
@@ -221,10 +213,6 @@ def as_landmark_list(field):
     return []
 
 def analyze_speaker_posture(pose_lms):
-    """
-    Mirror-safe posture classifier comparing shoulder width vs. wrist/elbow span.
-    Indices: 11=L_Shoulder, 12=R_Shoulder, 13=L_Elbow, 14=R_Elbow, 15=L_Wrist, 16=R_Wrist.
-    """
     if not pose_lms or len(pose_lms) < 17:
         return "Balanced Posture", (56, 189, 248)
 
@@ -258,14 +246,130 @@ def render_heatmap_bgr(acc_array):
     colored = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
     return norm, colored
 
+def process_frame_for_stage(frame_bgr, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots):
+    """Runs Holistic inference on a mirrored BGR frame and updates session heatmap/KPIs."""
+    frame = cv2.resize(frame_bgr, (W_RES, H_RES))
+    h, w = H_RES, W_RES
+    posture_label = "No Speaker Detected"
+    posture_col = (148, 163, 184)
+    current_zone = "N/A"
+
+    if detector is not None:
+        small_rgb = cv2.cvtColor(cv2.resize(frame, (480, 270)), cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=small_rgb)
+        result = detector.detect(mp_image)
+
+        pose = as_landmark_list(getattr(result, "pose_landmarks", None))
+        if len(pose) >= 13:
+            posture_label, posture_col = analyze_speaker_posture(pose)
+
+            st.session_state.total_samples += 1
+            if posture_label == "Open Posture":
+                st.session_state.open_frames += 1
+            elif posture_label == "Closed Posture":
+                st.session_state.closed_frames += 1
+            else:
+                st.session_state.balanced_frames += 1
+
+            if len(pose) > 24 and pose[23].y < 0.95 and pose[24].y < 0.95:
+                body_x = int(((pose[23].x + pose[24].x) / 2.0) * w)
+                body_y = int(((pose[23].y + pose[24].y) / 2.0) * h)
+            else:
+                body_x = int(((pose[11].x + pose[12].x) / 2.0) * w)
+                body_y = int(((pose[11].y + pose[12].y) / 2.0) * h)
+
+            if st.session_state.prev_hip_pt is not None:
+                step_dist = math.hypot(
+                    body_x - st.session_state.prev_hip_pt[0],
+                    body_y - st.session_state.prev_hip_pt[1]
+                )
+                if 3.0 < step_dist < 95.0:
+                    st.session_state.distance_px += step_dist
+            st.session_state.prev_hip_pt = (body_x, body_y)
+
+            if body_x < w // 3:
+                current_zone = "Left Stage"
+            elif body_x > (2 * w) // 3:
+                current_zone = "Right Stage"
+            else:
+                current_zone = "Center Stage"
+            st.session_state.zone_counts[current_zone] += 1
+
+            spot = np.zeros((h, w), dtype=np.float32)
+            if 0 <= body_x < w and 0 <= body_y < h:
+                cv2.circle(spot, (body_x, body_y), trail_radius, float(heat_gain), -1)
+
+            for raw_hand in [
+                getattr(result, "left_hand_landmarks", None),
+                getattr(result, "right_hand_landmarks", None)
+            ]:
+                hand_group = as_landmark_list(raw_hand)
+                if len(hand_group) > 0:
+                    wrist_pt = hand_group[0]
+                    hwx, hwy = int(wrist_pt.x * w), int(wrist_pt.y * h)
+                    if st.session_state.prev_hand_pt is not None:
+                        h_step = math.hypot(
+                            hwx - st.session_state.prev_hand_pt[0],
+                            hwy - st.session_state.prev_hand_pt[1]
+                        )
+                        if h_step > 28.0:
+                            st.session_state.hand_motion_events += 1
+                    st.session_state.prev_hand_pt = (hwx, hwy)
+
+                    for h_pt in hand_group:
+                        hx, hy = int(h_pt.x * w), int(h_pt.y * h)
+                        if 0 <= hx < w and 0 <= hy < h:
+                            cv2.circle(spot, (hx, hy), 14, float(heat_gain * 0.35), -1)
+                            if show_pose_dots:
+                                cv2.circle(frame, (hx, hy), 3, (250, 204, 21), -1)
+
+            spot = cv2.GaussianBlur(spot, (51, 51), 0)
+            st.session_state.heatmap_acc = np.clip(st.session_state.heatmap_acc + spot, 0, 255)
+
+            if show_pose_dots:
+                for idx_p in [11, 12, 13, 14, 15, 16, 23, 24]:
+                    if idx_p < len(pose):
+                        px, py = int(pose[idx_p].x * w), int(pose[idx_p].y * h)
+                        cv2.circle(frame, (px, py), 5, posture_col, -1)
+
+    norm_heat, colored_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
+
+    if view_mode == "Pure Movement Heatmap":
+        composed = colored_heat.copy()
+    elif view_mode == "Pose Skeleton + Zone Grid":
+        composed = frame.copy()
+    else:
+        mask = (norm_heat > 12).astype(np.uint8)
+        heat_overlay = cv2.bitwise_and(colored_heat, colored_heat, mask=mask)
+        composed = cv2.addWeighted(frame, 0.78, heat_overlay, 0.65, 0)
+
+    if show_grid:
+        cv2.line(composed, (w // 3, 0), (w // 3, h), (148, 163, 184), 1)
+        cv2.line(composed, ((2 * w) // 3, 0), ((2 * w) // 3, h), (148, 163, 184), 1)
+        cv2.putText(composed, "LEFT ZONE", (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
+        cv2.putText(composed, "CENTER ZONE", (w // 2 - 55, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
+        cv2.putText(composed, "RIGHT ZONE", ((2 * w) // 3 + 18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
+
+    cv2.rectangle(composed, (14, h - 46), (415, h - 14), (10, 15, 28), -1)
+    cv2.circle(composed, (30, h - 30), 6, posture_col, -1)
+    cv2.putText(
+        composed,
+        f"{posture_label} | {current_zone}",
+        (44, h - 25),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (248, 250, 252),
+        2
+    )
+    return composed, posture_label, current_zone
+
 def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_bursts, zone_counts, total_samples):
-    """Generates actionable speaker feedback, overall score, and plain-text report."""
-    if total_samples < 10:
+    if total_samples < 3:
         return (
             0,
             "Insufficient Data",
-            ["Stand in front of the camera and speak/move for at least 10–15 seconds to generate personalized suggestions."],
-            "TalkVision — Speaker Coaching Report\nStatus: Not enough frames recorded yet.\n"
+            ["Capture or stream a few practice frames in front of the camera to generate personalized suggestions."],
+            "TalkVision — Speaker Coaching Report\nStatus: Not enough samples recorded yet.\n"
         )
 
     zone_total = max(1, sum(zone_counts.values()))
@@ -287,7 +391,7 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
 
     if dominant_share > 75.0:
         zone_pts = 18
-        suggestions.append(f"Expand zone coverage: you spent {dominant_share:.0f}% of the session in {dominant_zone}. Step into other zones when shifting ideas.")
+        suggestions.append(f"Expand zone coverage: you spent {dominant_share:.0f}% of samples in {dominant_zone}. Step into other zones when shifting ideas.")
     else:
         zone_pts = 35
         suggestions.append(f"Balanced zone coverage: you used multiple stage zones (most time in {dominant_zone} at {dominant_share:.0f}%).")
@@ -303,19 +407,14 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
         suggestions.append("Steady delivery pace: your movement and hand cues are moderate—add a brief pause and step when starting a new point.")
 
     score = min(100, posture_pts + zone_pts + energy_pts)
-    if score >= 80:
-        rating = "Stage Ready"
-    elif score >= 55:
-        rating = "Solid & Improving"
-    else:
-        rating = "Needs Practice"
+    rating = "Stage Ready" if score >= 80 else ("Solid & Improving" if score >= 55 else "Needs Practice")
 
     report_txt = (
         "==================================================\n"
         "TALKVISION — SPEAKER COACHING REPORT\n"
         "==================================================\n"
         f"Overall Presence Score : {score}/100 ({rating})\n"
-        f"Frames Analyzed        : {total_samples}\n"
+        f"Samples Analyzed       : {total_samples}\n"
         f"Open Posture           : {open_pct:.1f}%\n"
         f"Balanced Posture       : {balanced_pct:.1f}%\n"
         f"Closed Posture         : {closed_pct:.1f}%\n"
@@ -334,6 +433,12 @@ def build_coaching_report(open_pct, closed_pct, balanced_pct, est_meters, hand_b
 # ---------------------------------------------------------
 with st.sidebar:
     st.markdown("### 🎛️ Stage & Heatmap Controls")
+    camera_source = st.radio(
+        "Camera Input Mode",
+        ["Browser Camera (Cloud & Local)", "Continuous Webcam (Local Only)"],
+        index=0,
+        help="Use Browser Camera on Streamlit Cloud so visitors can allow their own browser camera."
+    )
     view_mode = st.selectbox(
         "Visualization Mode",
         ["Live Camera + Heatmap Overlay", "Pure Movement Heatmap", "Pose Skeleton + Zone Grid"]
@@ -373,9 +478,12 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+if model_err:
+    st.warning(f"MediaPipe Holistic engine warning: {model_err}")
+
 top1, top2, top3, top4 = st.columns([1.15, 1.35, 1.25, 1.25])
 with top1:
-    run_camera = st.toggle("📷 Start Practice Camera", value=True)
+    run_local_cam = st.toggle("📷 Active Camera Toggle", value=True)
 with top2:
     posture_box = st.empty()
     posture_box.markdown("<div class='kpi-box'>Posture: <strong>Standby</strong></div>", unsafe_allow_html=True)
@@ -398,138 +506,57 @@ tab_studio, tab_report, tab_guide = st.tabs([
 with tab_studio:
     video_slot = st.empty()
 
-    if run_camera:
-        notice = st.info("📷 Initializing webcam for stage tracking...")
+    if not run_local_cam:
+        st.info("Camera tracking is paused. Below is your saved movement heatmap from this session.")
+        _, saved_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
+        video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+
+    elif camera_source == "Browser Camera (Cloud & Local)":
+        st.caption("Allow camera permission in your browser and capture practice frames across Left, Center, and Right zones.")
+        snap = st.camera_input("Capture Practice Frame", label_visibility="collapsed")
+
+        if snap is not None:
+            snap_bytes = snap.getvalue()
+            snap_sig = hashlib_bytes = hash(snap_bytes)
+            pil_frame = Image.open(io.BytesIO(snap_bytes)).convert("RGB")
+            bgr_frame = cv2.flip(cv2.cvtColor(np.array(pil_frame), cv2.COLOR_RGB2BGR), 1)
+
+            composed, posture_label, current_zone = process_frame_for_stage(
+                bgr_frame, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
+            )
+            t_s = max(1, st.session_state.total_samples)
+            live_open = (st.session_state.open_frames / t_s) * 100.0
+            posture_box.markdown(f"<div class='kpi-box'>Posture: <strong>{posture_label}</strong></div>", unsafe_allow_html=True)
+            zone_box.markdown(f"<div class='kpi-box'>Active Zone: <strong>{current_zone}</strong></div>", unsafe_allow_html=True)
+            open_box.markdown(f"<div class='kpi-box'>Open Posture: <strong>{live_open:.0f}%</strong></div>", unsafe_allow_html=True)
+
+            _, jpeg_bytes = cv2.imencode(".jpg", composed, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            video_slot.image(jpeg_bytes.tobytes(), use_container_width=True)
+        else:
+            _, saved_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
+            video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+
+    else:
+        notice = st.info("📷 Initializing local webcam for continuous stage tracking...")
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             cap = cv2.VideoCapture(0, cv2.CAP_MSMF)
 
         ret, warm = cap.read()
         if not ret or warm is None:
-            notice.error("❌ Unable to access webcam. Close other camera apps (Zoom/Camera) and refresh.")
+            notice.error("❌ Unable to access local webcam. Close other camera apps or switch to Browser Camera.")
         else:
             notice.empty()
             frame_count = 0
-
             try:
-                while run_camera and cap.isOpened():
+                while run_local_cam and cap.isOpened():
                     ret, frame = cap.read()
                     if not ret or frame is None:
                         break
 
-                    frame = cv2.flip(frame, 1)
-                    frame = cv2.resize(frame, (W_RES, H_RES))
-                    h, w = H_RES, W_RES
-
-                    small_rgb = cv2.cvtColor(cv2.resize(frame, (480, 270)), cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=small_rgb)
-                    result = detector.detect(mp_image)
-
-                    posture_label = "No Speaker Detected"
-                    posture_col = (148, 163, 184)
-                    current_zone = "N/A"
-
-                    pose = as_landmark_list(getattr(result, "pose_landmarks", None))
-                    if len(pose) >= 13:
-                        posture_label, posture_col = analyze_speaker_posture(pose)
-
-                        st.session_state.total_samples += 1
-                        if posture_label == "Open Posture":
-                            st.session_state.open_frames += 1
-                        elif posture_label == "Closed Posture":
-                            st.session_state.closed_frames += 1
-                        else:
-                            st.session_state.balanced_frames += 1
-
-                        if len(pose) > 24 and pose[23].y < 0.95 and pose[24].y < 0.95:
-                            body_x = int(((pose[23].x + pose[24].x) / 2.0) * w)
-                            body_y = int(((pose[23].y + pose[24].y) / 2.0) * h)
-                        else:
-                            body_x = int(((pose[11].x + pose[12].x) / 2.0) * w)
-                            body_y = int(((pose[11].y + pose[12].y) / 2.0) * h)
-
-                        if st.session_state.prev_hip_pt is not None:
-                            step_dist = math.hypot(
-                                body_x - st.session_state.prev_hip_pt[0],
-                                body_y - st.session_state.prev_hip_pt[1]
-                            )
-                            if 3.0 < step_dist < 95.0:
-                                st.session_state.distance_px += step_dist
-                        st.session_state.prev_hip_pt = (body_x, body_y)
-
-                        if body_x < w // 3:
-                            current_zone = "Left Stage"
-                        elif body_x > (2 * w) // 3:
-                            current_zone = "Right Stage"
-                        else:
-                            current_zone = "Center Stage"
-                        st.session_state.zone_counts[current_zone] += 1
-
-                        spot = np.zeros((h, w), dtype=np.float32)
-                        if 0 <= body_x < w and 0 <= body_y < h:
-                            cv2.circle(spot, (body_x, body_y), trail_radius, float(heat_gain), -1)
-
-                        for raw_hand in [
-                            getattr(result, "left_hand_landmarks", None),
-                            getattr(result, "right_hand_landmarks", None)
-                        ]:
-                            hand_group = as_landmark_list(raw_hand)
-                            if len(hand_group) > 0:
-                                wrist_pt = hand_group[0]
-                                hwx, hwy = int(wrist_pt.x * w), int(wrist_pt.y * h)
-                                if st.session_state.prev_hand_pt is not None:
-                                    h_step = math.hypot(
-                                        hwx - st.session_state.prev_hand_pt[0],
-                                        hwy - st.session_state.prev_hand_pt[1]
-                                    )
-                                    if h_step > 28.0:
-                                        st.session_state.hand_motion_events += 1
-                                st.session_state.prev_hand_pt = (hwx, hwy)
-
-                                for h_pt in hand_group:
-                                    hx, hy = int(h_pt.x * w), int(h_pt.y * h)
-                                    if 0 <= hx < w and 0 <= hy < h:
-                                        cv2.circle(spot, (hx, hy), 14, float(heat_gain * 0.35), -1)
-                                        if show_pose_dots:
-                                            cv2.circle(frame, (hx, hy), 3, (250, 204, 21), -1)
-
-                        spot = cv2.GaussianBlur(spot, (51, 51), 0)
-                        st.session_state.heatmap_acc = np.clip(st.session_state.heatmap_acc + spot, 0, 255)
-
-                        if show_pose_dots:
-                            for idx_p in [11, 12, 13, 14, 15, 16, 23, 24]:
-                                if idx_p < len(pose):
-                                    px, py = int(pose[idx_p].x * w), int(pose[idx_p].y * h)
-                                    cv2.circle(frame, (px, py), 5, posture_col, -1)
-
-                    norm_heat, colored_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
-
-                    if view_mode == "Pure Movement Heatmap":
-                        composed = colored_heat.copy()
-                    elif view_mode == "Pose Skeleton + Zone Grid":
-                        composed = frame.copy()
-                    else:
-                        mask = (norm_heat > 12).astype(np.uint8)
-                        heat_overlay = cv2.bitwise_and(colored_heat, colored_heat, mask=mask)
-                        composed = cv2.addWeighted(frame, 0.78, heat_overlay, 0.65, 0)
-
-                    if show_grid:
-                        cv2.line(composed, (w // 3, 0), (w // 3, h), (148, 163, 184), 1)
-                        cv2.line(composed, ((2 * w) // 3, 0), ((2 * w) // 3, h), (148, 163, 184), 1)
-                        cv2.putText(composed, "LEFT ZONE", (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
-                        cv2.putText(composed, "CENTER ZONE", (w // 2 - 55, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
-                        cv2.putText(composed, "RIGHT ZONE", ((2 * w) // 3 + 18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (226, 232, 240), 2)
-
-                    cv2.rectangle(composed, (14, h - 46), (415, h - 14), (10, 15, 28), -1)
-                    cv2.circle(composed, (30, h - 30), 6, posture_col, -1)
-                    cv2.putText(
-                        composed,
-                        f"{posture_label} | {current_zone}",
-                        (44, h - 25),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.48,
-                        (248, 250, 252),
-                        2
+                    mirrored = cv2.flip(frame, 1)
+                    composed, posture_label, current_zone = process_frame_for_stage(
+                        mirrored, view_mode, heat_gain, trail_radius, show_grid, show_pose_dots
                     )
 
                     frame_count += 1
@@ -544,10 +571,6 @@ with tab_studio:
                     video_slot.image(jpeg_bytes.tobytes(), use_container_width=True)
             finally:
                 cap.release()
-    else:
-        st.info("Practice camera is paused. Below is your saved movement heatmap from this session.")
-        _, saved_heat = render_heatmap_bgr(st.session_state.heatmap_acc)
-        video_slot.image(cv2.cvtColor(saved_heat, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
 
 with tab_report:
     st.markdown("### 📊 Posture & Stage Zone Breakdown")
@@ -606,7 +629,7 @@ with tab_report:
     summary_csv = pd.DataFrame([{
         "presence_score": score_val,
         "rating": rating_label,
-        "total_frames": st.session_state.total_samples,
+        "total_samples": st.session_state.total_samples,
         "open_posture_pct": round(open_pct, 2),
         "balanced_posture_pct": round(balanced_pct, 2),
         "closed_posture_pct": round(closed_pct, 2),
@@ -644,8 +667,8 @@ with tab_guide:
     with g1:
         st.markdown("""
         <div class="info-card">
-            <div class="info-card-title">1. Framing & Setup</div>
-            <p class="info-card-text">Keep <strong>app.py</strong> and <strong>holistic_landmarker.task</strong> in the same folder. Stand back enough so your shoulders, arms, and hands stay visible with clean front light.</p>
+            <div class="info-card-title">1. Cloud & Local Camera</div>
+            <p class="info-card-text">On <strong>Streamlit Cloud</strong>, keep <strong>Browser Camera</strong> selected so visitors can allow their browser camera; on <strong>local VS Code</strong>, you can also switch to <strong>Continuous Webcam</strong>.</p>
         </div>
         """, unsafe_allow_html=True)
     with g2:
